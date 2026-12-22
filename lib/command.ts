@@ -1,7 +1,6 @@
 import { Command } from "@cliffy/command";
-import { red } from "@std/fmt/colors";
 import { Main, type MainOptions } from "./main.ts";
-import CustomError from "./custom_error.ts";
+import { reportError } from "./custom_error.ts";
 import { VERSION } from "./version.ts";
 import { checkForUpdate } from "./update_check.ts";
 
@@ -41,19 +40,7 @@ export default async function () {
         const main = new Main(options);
         main.command(files);
       } catch (err) {
-        if (err instanceof CustomError) {
-          console.error(
-            opts.color ? red(`ERROR: ${err.message}`) : `ERROR: ${err.message}`,
-          );
-          Deno.exit(1);
-        } else if (err instanceof SyntaxError) {
-          console.error(
-            opts.color ? red("ERROR: Invalid JSON") : "ERROR: Invalid JSON",
-          );
-          throw err;
-        } else {
-          throw err;
-        }
+        reportError(err, opts.color);
       }
     })
     .parse(Deno.args);

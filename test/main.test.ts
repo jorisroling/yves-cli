@@ -3,7 +3,9 @@ import {
   assertEquals,
   assertMatch,
   assertStringIncludes,
+  assertThrows,
 } from "@std/assert";
+import CustomError from "../lib/custom_error.ts";
 import { Main } from "../lib/main.ts";
 import { PassThrough } from "node:stream";
 import { compareVersions } from "../lib/update_check.ts";
@@ -59,9 +61,27 @@ Deno.test("parse - strips XSSI prefix", () => {
   assertEquals(main.parse(')]}\',{"a": 1}'), { a: 1 });
 });
 
-Deno.test("parse - returns undefined for non-object JSON", () => {
+Deno.test("parse - accepts any JSON value, not only objects", () => {
   const main = new Main({ color: false });
-  assertEquals(main.parse("hello world"), undefined);
+  assertEquals(main.parse("[1, 2, 3]"), [1, 2, 3]);
+  assertEquals(main.parse('"hi"'), "hi");
+  assertEquals(main.parse("42"), 42);
+  assertEquals(main.parse("null"), null);
+});
+
+Deno.test("parse - returns undefined for empty input", () => {
+  const main = new Main({ color: false });
+  assertEquals(main.parse(""), undefined);
+  assertEquals(main.parse("  \n"), undefined);
+});
+
+Deno.test("parse - throws a CustomError naming the source for invalid JSON", () => {
+  const main = new Main({ color: false });
+  const err = assertThrows(
+    () => main.parse("hello world", "x.json"),
+    CustomError,
+  );
+  assertStringIncludes(err.message, "invalid JSON in x.json");
 });
 
 // --- file reading ---
@@ -203,12 +223,11 @@ Deno.test("--query - filters with $in operator", () => {
 
 Deno.test("--query - errors when data is not an array", () => {
   const main = new Main({ color: false, query: '{"id": 1}' });
-  const messages: string[] = [];
-  const originalError = console.error;
-  console.error = (...args: unknown[]) => messages.push(args.join(" "));
-  main.doProcess({ id: 1 });
-  console.error = originalError;
-  assert(messages.some((m) => m.includes("not of type array")));
+  assertThrows(
+    () => main.doProcess({ id: 1 }),
+    CustomError,
+    "not of type array",
+  );
 });
 
 // --- --fields option ---
@@ -228,12 +247,11 @@ Deno.test("--fields - picks specified fields from array items", () => {
 
 Deno.test("--fields - errors when data is not an array", () => {
   const main = new Main({ color: false, fields: "id" });
-  const messages: string[] = [];
-  const originalError = console.error;
-  console.error = (...args: unknown[]) => messages.push(args.join(" "));
-  main.doProcess({ id: 1 });
-  console.error = originalError;
-  assert(messages.some((m) => m.includes("not of type array")));
+  assertThrows(
+    () => main.doProcess({ id: 1 }),
+    CustomError,
+    "not of type array",
+  );
 });
 
 // --- color output ---
@@ -304,4 +322,93 @@ Deno.test("compareVersions - returns false for older version", () => {
   assert(!compareVersions("1.1.5", "1.1.4"));
   assert(!compareVersions("1.1.5", "1.0.9"));
   assert(!compareVersions("2.0.0", "1.9.9"));
+});
+
+// --- CLI error handling and exit status ---
+
+async function runFull(
+  input: string | null,
+  ...args: string[]
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const cmd = new Deno.Command("deno", {
+    args: ["run", "--allow-read", "--allow-env", cli, "--no-color", ...args],
+    stdin: input === null ? "null" : "piped",
+    stdout: "piped",
+    stderr: "piped",
+  });
+  const child = cmd.spawn();
+  if (input !== null) {
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(input));
+    await writer.close();
+  }
+  const { code, stdout, stderr } = await child.output();
+  const dec = new TextDecoder();
+  return { code, stdout: dec.decode(stdout), stderr: dec.decode(stderr) };
+}
+
+Deno.test("CLI - prints a top-level array from stdin", async () => {
+  const r = await runFull("[1,2,3]");
+  assertEquals(r.code, 0);
+  assertStringIncludes(r.stdout, "1");
+  assert(!r.stdout.includes("undefined"));
+});
+
+Deno.test("CLI - prints a top-level string from stdin", async () => {
+  const r = await runFull('"hi"');
+  assertEquals(r.code, 0);
+  assertStringIncludes(r.stdout, "hi");
+});
+
+Deno.test("CLI - empty stdin prints nothing and succeeds", async () => {
+  const r = await runFull("");
+  assertEquals(r.code, 0);
+  assertEquals(r.stdout, "");
+  assertEquals(r.stderr, "");
+});
+
+Deno.test("CLI - invalid JSON on stdin: one-line error, exit 1", async () => {
+  const r = await runFull("{bad");
+  assertEquals(r.code, 1);
+  assertStringIncludes(r.stderr, "ERROR: invalid JSON in stdin");
+  assert(!r.stderr.includes("Uncaught"), r.stderr);
+});
+
+Deno.test("CLI - invalid JSON in a file: one-line error, exit 1", async () => {
+  const file = await Deno.makeTempFile({ suffix: ".json" });
+  try {
+    await Deno.writeTextFile(file, "{bad");
+    const r = await runFull(null, file);
+    assertEquals(r.code, 1);
+    assertStringIncludes(r.stderr, `ERROR: invalid JSON in ${file}`);
+    assert(!r.stderr.includes("Uncaught"), r.stderr);
+  } finally {
+    await Deno.remove(file);
+  }
+});
+
+Deno.test("CLI - missing file: one-line error, exit 1", async () => {
+  const r = await runFull(null, "/nonexistent/yves-test.json");
+  assertEquals(r.code, 1);
+  assertStringIncludes(
+    r.stderr,
+    "ERROR: cannot read /nonexistent/yves-test.json",
+  );
+  assert(!r.stderr.includes("Uncaught"), r.stderr);
+});
+
+Deno.test("CLI - a bad file does not stop the next one", async () => {
+  const r = await runFull(
+    null,
+    "/nonexistent/yves-test.json",
+    `${fixtures}a.json`,
+  );
+  assertEquals(r.code, 1);
+  assert(r.stdout.length > 0);
+});
+
+Deno.test("CLI - --query on a non-array exits 1", async () => {
+  const r = await runFull('{"a":1}', "-q", "{a:1}");
+  assertEquals(r.code, 1);
+  assertStringIncludes(r.stderr, "not of type array");
 });

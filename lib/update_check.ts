@@ -1,9 +1,11 @@
 import { bold, yellow } from "@std/fmt/colors";
 import { VERSION } from "./version.ts";
 
-const CACHE_DIR = `${Deno.env.get("HOME")}/.cache/yves`;
-const CACHE_FILE = `${CACHE_DIR}/update-check.json`;
+const HOME = Deno.env.get("HOME");
+const CACHE_DIR = HOME ? `${HOME}/.cache/yves` : null;
+const CACHE_FILE = CACHE_DIR ? `${CACHE_DIR}/update-check.json` : null;
 const CHECK_INTERVAL = 24 * 60 * 60 * 1000; // 24 hours
+const FETCH_TIMEOUT = 3000; // never hold up the CLI for long
 const REPO = "jorisroling/yves-cli";
 
 interface CacheData {
@@ -22,6 +24,7 @@ export function compareVersions(current: string, latest: string): boolean {
 }
 
 function readCache(): CacheData | null {
+  if (!CACHE_FILE) return null;
   try {
     return JSON.parse(Deno.readTextFileSync(CACHE_FILE));
   } catch {
@@ -30,6 +33,7 @@ function readCache(): CacheData | null {
 }
 
 function writeCache(data: CacheData): void {
+  if (!CACHE_DIR || !CACHE_FILE) return;
   try {
     Deno.mkdirSync(CACHE_DIR, { recursive: true });
     Deno.writeTextFileSync(CACHE_FILE, JSON.stringify(data));
@@ -43,12 +47,16 @@ async function fetchLatestVersion(): Promise<string | null> {
     `https://api.github.com/repos/${REPO}/releases/latest`,
     {
       headers: { "Accept": "application/vnd.github.v3+json" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT),
     },
   );
-  if (!resp.ok) return null;
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    return null;
+  }
   const data = await resp.json();
-  const tag = data.tag_name as string;
-  return tag.replace(/^v/, "");
+  const tag = data?.tag_name;
+  return typeof tag === "string" ? tag.replace(/^v/, "") : null;
 }
 
 function notify(latestVersion: string): void {

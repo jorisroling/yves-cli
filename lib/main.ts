@@ -1,6 +1,7 @@
 import process from "node:process";
 import yves from "yves";
 import OutputStream from "./output_stream.ts";
+import CustomError, { reportError } from "./custom_error.ts";
 import _sift from "sift";
 import _jsonic from "jsonic";
 
@@ -83,11 +84,18 @@ export class Main {
     });
   }
 
-  parse(json: string): Record<string, unknown> | undefined {
-    if (json.indexOf("{") >= 0) {
-      return JSON.parse(
-        json.substring(0, 5) === ")]}'," ? json.substring(5) : json,
-      );
+  /*
+   * Parse any JSON value. Returns undefined for empty input, so there is
+   * nothing to print. Throws a CustomError for invalid JSON.
+   */
+  parse(json: string, source = "input"): unknown {
+    const text = (json.startsWith(")]}',") ? json.substring(5) : json).trim();
+    if (text === "") return undefined;
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CustomError(`invalid JSON in ${source}: ${reason}`);
     }
   }
 
@@ -101,11 +109,10 @@ export class Main {
         const expr = JSON.parse(JSON.stringify(jsonic(this.options.query)));
         object = object.filter(sift(expr));
       } else {
-        console.error(
+        throw new CustomError(
           `Data root is not of type array (but of type ${typeof object}), so query is not possible.` +
             (this.options.root ? "" : " Maybe --root can help?"),
         );
-        return;
       }
     }
 
@@ -116,11 +123,10 @@ export class Main {
           pick(item, fields)
         );
       } else {
-        console.error(
+        throw new CustomError(
           `Data root is not of type array (but of type ${typeof object}), so fields is not possible.` +
             (this.options.root ? "" : " Maybe --root can help?"),
         );
-        return;
       }
     }
 
@@ -132,11 +138,28 @@ export class Main {
    * Read, parse, and output each in sequence.
    */
   forFiles(filenames: string[]): void {
-    filenames.forEach((filename) => {
-      const string = Deno.readTextFileSync(filename);
-      const object = this.parse(string);
-      this.doProcess(object);
-    });
+    for (const filename of filenames) {
+      try {
+        this.processText(this.readFile(filename), filename);
+      } catch (err) {
+        reportError(err, this.options.color);
+      }
+    }
+  }
+
+  readFile(filename: string): string {
+    try {
+      return Deno.readTextFileSync(filename);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new CustomError(`cannot read ${filename}: ${reason}`);
+    }
+  }
+
+  processText(text: string, source: string): void {
+    const object = this.parse(text, source);
+    if (object === undefined) return;
+    this.doProcess(object);
   }
 
   /*
@@ -147,8 +170,11 @@ export class Main {
       this._capture += chunk;
     });
     stream.on("end", () => {
-      const object = this.parse(this._capture);
-      this.doProcess(object);
+      try {
+        this.processText(this._capture, "stdin");
+      } catch (err) {
+        reportError(err, this.options.color);
+      }
     });
   }
 
@@ -163,7 +189,7 @@ export class Main {
       this.forFiles(args);
     } else {
       process.stdin.resume();
-      process.stdin.on("end", () => setTimeout(() => Deno.exit(0), 0));
+      process.stdin.on("end", () => setTimeout(() => Deno.exit(), 0));
       this.fromStream(process.stdin);
     }
   }
